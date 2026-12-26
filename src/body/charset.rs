@@ -1,4 +1,4 @@
-use encoding_rs::{Decoder, Encoder, Encoding};
+use encoding_rs::{CoderResult, Decoder, Encoder, Encoding};
 use std::fmt;
 use std::io;
 
@@ -36,11 +36,12 @@ where
     }
 }
 
-impl<R: io::Read> io::Read for CharCodec<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.reached_end && self.output_buf.unconsumed().is_empty() {
-            return Ok(0);
-        }
+impl<R: io::Read> CharCodec<R> {
+    /// Fill the empty output_buf with decoded text. Drops the decoder at the end of the input.
+    fn decode(&mut self) -> io::Result<()> {
+        let Some(dec) = &mut self.dec else {
+            return Ok(());
+        };
 
         // Ensure we have at least 4 bytes of input to decode, or we've reached EOF
         while self.input_buf.unconsumed().len() < 4 && !self.reached_end {
@@ -55,54 +56,71 @@ impl<R: io::Read> io::Read for CharCodec<R> {
         }
 
         let input = self.input_buf.unconsumed();
-
-        if self.output_buf.free_mut().len() < 4 {
-            self.output_buf.add_space(1024);
-        }
         let output = self.output_buf.free_mut();
+        let (result, input_used, output_used, _had_errors) =
+            dec.decode_to_utf8(input, output, self.reached_end);
 
-        if let Some(dec) = &mut self.dec {
-            let (_, input_used, output_used, _had_errors) =
-                dec.decode_to_utf8(input, output, self.reached_end);
+        self.input_buf.consume(input_used);
+        self.output_buf.add_filled(output_used);
 
-            self.input_buf.consume(input_used);
-            self.output_buf.add_filled(output_used);
-
-            if self.reached_end {
-                // Can't be used again
-                self.dec = None;
-            }
+        // With a full output, there can be input left even if we reached the end
+        if self.reached_end && result == CoderResult::InputEmpty {
+            // Can't be used again
+            self.dec = None;
         }
 
-        // The output_buf contains UTF-8 data produced by decode_to_utf8(), which guarantees
-        // char boundaries. When we have an encoder (converting UTF-8 to another encoding),
-        // encode_from_utf8() returns input_used on char boundaries, so consume() maintains
-        // the invariant. When we have no encoder (already UTF-8), we copy arbitrary byte
-        // amounts, but that's safe because we never need to parse it as UTF-8 - we just
-        // pass the bytes through.
-        let bytes = self.output_buf.unconsumed();
+        Ok(())
+    }
+}
 
-        let amount = if let Some(enc) = &mut self.enc {
-            // unwrap is ok because it is on a char boundary, and non-utf8 chars have been replaced
-            let utf8 = std::str::from_utf8(bytes).unwrap();
-            let (_, input_used, output_used, _) = enc.encode_from_utf8(utf8, buf, self.reached_end);
-            self.output_buf.consume(input_used);
+impl<R: io::Read> io::Read for CharCodec<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
 
-            if self.reached_end {
-                // Can't be used again
-                self.enc = None;
+        loop {
+            if self.output_buf.unconsumed().is_empty() {
+                self.decode()?;
             }
 
-            output_used
-        } else {
-            // No encoder, we want utf8
-            let max = bytes.len().min(buf.len());
-            buf[..max].copy_from_slice(&bytes[..max]);
-            self.output_buf.consume(max);
-            max
-        };
+            // The output_buf contains UTF-8 data produced by decode_to_utf8(), which guarantees
+            // char boundaries. When we have an encoder (converting UTF-8 to another encoding),
+            // encode_from_utf8() returns input_used on char boundaries, so consume() maintains
+            // the invariant. When we have no encoder (already UTF-8), we copy arbitrary byte
+            // amounts, but that's safe because we never need to parse it as UTF-8 - we just
+            // pass the bytes through.
+            let bytes = self.output_buf.unconsumed();
+            let decoded_all = self.dec.is_none();
 
-        Ok(amount)
+            if let Some(enc) = &mut self.enc {
+                // unwrap is ok because it is on a char boundary, and non-utf8 chars have been replaced
+                let utf8 = std::str::from_utf8(bytes).unwrap();
+                let (result, input_used, output_used, _) =
+                    enc.encode_from_utf8(utf8, buf, decoded_all);
+                self.output_buf.consume(input_used);
+
+                if decoded_all && result == CoderResult::InputEmpty {
+                    // Can't be used again
+                    self.enc = None;
+                }
+
+                // A full output without any bytes means that buf is too small to make progress
+                if output_used > 0 || result == CoderResult::OutputFull {
+                    return Ok(output_used);
+                }
+            } else if !bytes.is_empty() {
+                // No encoder, we want utf8
+                let max = bytes.len().min(buf.len());
+                buf[..max].copy_from_slice(&bytes[..max]);
+                self.output_buf.consume(max);
+                return Ok(max);
+            }
+
+            if self.dec.is_none() && self.enc.is_none() {
+                return Ok(0);
+            }
+        }
     }
 }
 
@@ -279,5 +297,63 @@ mod test {
 
         let output = String::from_utf8(result).unwrap();
         assert_eq!(output, input);
+    }
+
+    fn read_all(mut reader: impl io::Read, size: usize) -> Vec<u8> {
+        let mut result = Vec::new();
+        let mut buf = vec![0; size];
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                return result;
+            }
+            result.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn input_without_text_is_not_the_end() {
+        // The second read of the source has an escape sequence and half a character
+        let source = b"abcd".chain(&b"\x1b$BF|K\\8l\x1b(B end"[..]);
+        let source = source.take(8).chain(&b"|K\\8l\x1b(B end"[..]);
+        let codec = CharCodec::new(source, encoding_rs::ISO_2022_JP, encoding_rs::UTF_8);
+        let text = String::from_utf8(read_all(codec, 100)).unwrap();
+        assert_eq!(
+            text,
+            encoding_rs::ISO_2022_JP
+                .decode(b"abcd\x1b$BF|K\\8l\x1b(B end")
+                .0
+        );
+    }
+
+    #[test]
+    fn small_reads_get_all_text() {
+        for count in 1300..1500 {
+            for size in [1, 3, 7, 1000] {
+                let source = vec![0x80; count];
+                let codec = CharCodec::new(
+                    source.as_slice(),
+                    encoding_rs::WINDOWS_1252,
+                    encoding_rs::UTF_8,
+                );
+                assert_eq!(read_all(codec, size), "\u{20ac}".repeat(count).as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn small_reads_get_all_encoded_text() {
+        let text = "日本語".repeat(1000);
+        for size in [16, 100, 5000] {
+            let codec = CharCodec::new(
+                text.as_bytes(),
+                encoding_rs::UTF_8,
+                encoding_rs::ISO_2022_JP,
+            );
+            let encoded = read_all(codec, size);
+            let (decoded, _, had_errors) = encoding_rs::ISO_2022_JP.decode(&encoded);
+            assert!(!had_errors);
+            assert_eq!(decoded, text);
+        }
     }
 }
